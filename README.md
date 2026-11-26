@@ -2,6 +2,48 @@
 
 DTNEX is a high-performance system for distributing network topology information across Delay Tolerant Networks (DTN). It enables DTN nodes to build and maintain local contact graphs by exchanging information about network connectivity and node metadata.
 
+## What's new in v3
+
+This fork is the work of my B.Sc. thesis in Computer Engineering
+(University of Bologna, October 2026; supervisor Prof. Carlo Caini,
+co-supervisor Dr. Samo Grasic, author of DTNEX).
+
+**The problem.** CGR computes routes from the contact plan, so it is only
+as good as the plan it is fed. In DTNEX v2 the contact plan distributed
+across the network did not match the one actually configured in ION:
+
+| | DTNEX v2 | DTNEX v3 |
+|---|---|---|
+| **Source of announced contacts** | Synthesized from convergence-layer egress plans, then re-timed on each receiver's local clock, so the same contact had a different window at every hop | Read from ION's own contact plan through the `rfx_*` API, with absolute times that are never rewritten |
+| **Ranges (OWLT)** | Not exchanged: every receiver created a range with OWLT fixed at 1 s and default rate and confidence | New range message type (`r`) carrying the real OWLT; the contact payload grows from 3 to 7 fields, adding real `xmitRate` and `confidence` |
+| **Writes to the contact plan** | Every received contact triggered a removal with a null timestamp (equivalent to `ionadmin` scope `*`), deleting all contacts between the two nodes, operator-configured ones included, and rewriting the plan continuously | Targeted and idempotent: only the announced entry is touched, and nothing is written if it is already present with the same values |
+
+**Design principles**
+
+- **ION's contact plan is the single source of truth.** DTNEX announces only
+  what is configured in ION: scheduled contacts and declared ranges.
+- **Authority rule.** Each node announces only the outbound contacts and
+  ranges in which it is the `fromNode`.
+- **Targeted, idempotent writes.** Each received entry is looked up by its
+  exact identity key, and every write reports an explicit outcome:
+
+  | Outcome | Meaning |
+  |---|---|
+  | `IONC_NOOP` | Entry already present with the same values: nothing is written |
+  | `IONC_INSERTED` | New entry, inserted |
+  | `IONC_REVISED` | Rate or confidence of an existing contact updated in place |
+  | `IONC_REPLACED` | Different time window: targeted removal of the old entry, then insertion |
+  | `IONC_LOST` | Old entry removed but the new one could not be inserted |
+  | `IONC_ERROR` | ION API call failed or ION is unreachable |
+- **Clear architectural boundary.** All access to ION's contact plan is
+  isolated in the `ion_contacts` module (`ion_contacts.c` / `ion_contacts.h`).
+
+Epidemic forwarding, HMAC authentication and duplicate suppression are
+unchanged from v2. The protocol version number is bumped, so v3 deliberately
+does **not** interoperate with v2.
+
+Full design specification: [`docs/spec_dtnex_v3.md`](docs/spec_dtnex_v3.md)
+
 ## Overview
 
 DTNEX operates by having DTN nodes periodically exchange information about their configured contacts (communication opportunities) with other nodes in the network. This allows all nodes to build a comprehensive view of the network topology, which is essential for effective DTN routing.
@@ -236,6 +278,78 @@ EOF
 sudo systemctl enable dtnex
 sudo systemctl start dtnex
 ```
+
+## Testing
+
+v3 was validated on a reproducible multi-node testbed built with Vagrant and
+Ansible: **[testbed-dtnex](https://github.com/NiccoloBiserni/testbed-dtnex)**.
+Each VM runs its own ION instance (ION 4.1.3) and its own DTNEX instance.
+
+### Topology
+
+A 4-node chain. Nodes 1 and 4 have no direct link, and neither has the
+other's contacts in its initial contact plan, so an announcement from node 1
+can reach node 4 only through epidemic forwarding via nodes 2 and 3:
+
+```
+n1 ──── n2 ──── n3 ──── n4
+```
+
+### Method
+
+The validation is functional: it checks that the contact plans of all nodes
+converge to the expected state, not how the protocol scales. On each node the
+contact plan was dumped with `ionadmin` (`l contact`, `l range`) and
+cross-checked against the write outcomes recorded in the DTNEX logs.
+
+### Verified properties
+
+Each property corresponds to one of the v2 flaws above:
+
+1. **Faithful propagation:** a contact and its range, configured on a single
+   origin node, are replicated on every other node of the chain with exactly
+   the same time window, rate and OWLT.
+2. **Operator entries preserved:** a contact configured by hand on a
+   receiving node, for the same node pair as an incoming announcement but
+   with a different time window, survives the application of the received
+   contacts.
+3. **Idempotence at steady state:** during consecutive announcement cycles
+   with unchanged contact plans, every node reports `IONC_NOOP`: periodic
+   refreshes leave ION's contact plan untouched.
+
+### Running it
+
+```bash
+git clone https://github.com/NiccoloBiserni/testbed-dtnex.git
+cd testbed-dtnex
+# put the sources of this repository in vendor/dtnex-src/ (see vendor/README.md)
+NODES=4 TOPOLOGY=chain vagrant up
+
+# on each node
+vagrant ssh dtn-node1
+cd ~/dtn
+./start-ion.sh
+./start-dtnex.sh -d    # background, log in ~/dtn/log/dtnex.log
+./status.sh            # contact plan, ranges, egress plan, learned metadata
+```
+
+## Known limitations
+
+- **No explicit revocation:** an entry removed at its origin stays on the
+  other nodes until it expires.
+- **Nodes without DTNEX:** their contacts are never announced.
+- **Single-region operation:** the region number is carried in the payload
+  but DTNEX treats it opaquely; ION accepts or rejects each contact based on
+  the receiving node's region membership.
+- **No v2/v3 interoperability:** v3 nodes discard v2 messages, so a network
+  must be upgraded all at once. Mixed deployments can be kept apart by giving
+  the two networks different `presSharedNetworkKey` values.
+
+Future work includes explicit revocation (a TTL-style upper bound on
+announced windows, or a dedicated revocation message), a node-by-node
+migration path from v2, native region management, and a port to other
+Bundle Protocol implementations such as Unibo-BP, which would only need a
+new backend for the `ion_contacts` interface.
 
 ## CBOR Message Format Specification
 
